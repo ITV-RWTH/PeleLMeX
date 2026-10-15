@@ -98,7 +98,9 @@ jobs:
             reference_comparison: ON
           - os: ubuntu-24.04
             #Note mpich on ubuntu-24.04 does not run mpiexec correctly so we are using openmpi
-            install_deps: sudo apt-get install -y libopenmpi-dev openmpi-bin
+            install_deps:
+              sudo apt-get update
+              sudo apt-get install -y libopenmpi-dev openmpi-bin
             comp: gnu
             procs: $(nproc)
             ccache_cache: ~/.cache/ccache
@@ -138,11 +140,18 @@ jobs:
           if [ "${RUNNER_OS}" != "macOS" ]; then
             ${{github.workspace}}/Submodules/PelePhysics/Submodules/amrex/.github/workflows/dependencies/ubuntu_free_disk_space.sh
           fi
-      - name: Dependencies
+      - name: Dependencies (Ubuntu)
+        if: runner.os == 'Linux'
         run: |
-          # Install MPI
-          ${{matrix.install_deps}}
-          # Install Python packages
+          sudo apt-get update
+          sudo apt-get install -y libopenmpi-dev openmpi-bin
+          python -m pip install --upgrade pip
+          pip install pynose numpy pandas
+
+      - name: Dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install open-mpi automake ccache
           python -m pip install --upgrade pip
           pip install pynose numpy pandas
       - name: Install Ccache
@@ -202,7 +211,7 @@ jobs:
       - name: Checkout Reference Version
         if: env.DO_REF_COMPARE == 'true'
         run : |
-          git remote add amrexcomb https://github.com/AMReX-Combustion/PeleLMeX.git
+          git remote add amrexcomb https://github.com/Pele-Suite/PeleLMeX.git
           git fetch amrexcomb development --depth=1
           git checkout amrexcomb/development
           git submodule update --recursive --depth=1
@@ -267,6 +276,7 @@ jobs:
           cmake -E make_directory ${{runner.workspace}}/deps
       - name: Dependencies
         run: |
+          sudo apt-get update
           sudo apt-get install -y libopenmpi-dev openmpi-bin
       - name: Install Ccache
         run: |
@@ -488,7 +498,7 @@ jobs:
           sudo apt-key add GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB
           echo "deb https://apt.repos.intel.com/oneapi all main" | sudo tee /etc/apt/sources.list.d/oneAPI.list
           sudo apt-get update
-          sudo apt-get install -y intel-oneapi-compiler-dpcpp-cpp=2024.2.1-1079 intel-oneapi-mkl-devel=2024.2.2-15
+          sudo apt-get install -y intel-oneapi-compiler-dpcpp-cpp intel-oneapi-mkl-devel
       - name: Install Ccache
         run: |
           wget https://github.com/ccache/ccache/releases/download/v4.8/ccache-4.8-linux-x86_64.tar.xz
@@ -569,10 +579,12 @@ jobs:
           key: ccache-${{github.workflow}}-${{github.job}}-${{matrix.enable_eb}}-git-${{github.sha}}
           restore-keys: |
                ccache-${{github.workflow}}-${{github.job}}-${{matrix.enable_eb}}-git-
+      # Debug (-O0): linting does not need optimisation, and clang 18's
+      # optimiser crashes (SIGSEGV) on amrex's AMReX_EB_STL_utils.cpp at -O3.
       - name: Configure
         run: |
           cmake -B${{runner.workspace}}/build-clang-tidy \
-          -DCMAKE_BUILD_TYPE:STRING=Release \
+          -DCMAKE_BUILD_TYPE:STRING=Debug \
           -DCMAKE_VERBOSE_MAKEFILE:BOOL=ON \
           -DCMAKE_CXX_COMPILER:STRING=clang++ \
           -DCMAKE_C_COMPILER:STRING=clang \

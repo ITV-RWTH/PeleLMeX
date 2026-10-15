@@ -2,6 +2,8 @@
 #define PeleLMeX_H
 
 // PeleLMeX includes
+#include <limits>
+
 #include "PeleLMeX_UserKeys.H"
 #include "PeleLMeX_Index.H"
 #include "PeleLMeX_Derive.H"
@@ -10,6 +12,14 @@
 #include "DiagBase.H"
 #include "PeleLMeX_FlowControllerData.H"
 #include "PeleLMeX_BPatch.H"
+#include "PeleLMeX_MeshMap.H"
+#include "PeleLMeX_MeshMappedCellConsInterp.H"
+
+#ifdef AMREX_USE_ASCENT
+#include <AMReX_Conduit_Blueprint.H>
+#include <ascent.hpp>
+#include "PeleLMeX_Ascent.H"
+#endif
 
 #ifdef PELE_USE_PLASMA
 #include "PrecondOp.H"
@@ -74,6 +84,10 @@ public:
 
   // Simulation function
   void Evolve();
+
+#ifdef AMREX_USE_ASCENT
+  void doInSituViz();
+#endif
 
   // Unit Test function
   void Evaluate();
@@ -315,6 +329,25 @@ public:
    * \param a_pltFile path to PeleLMeX plot file
    */
   void initLevelDataFromPlt(const int a_lev, const std::string& a_dataPltFile);
+
+  /**
+   * \brief Compute level shift for multi-level mapping when coarsening from a
+   * plotfile. Currently only supports 2x coarsening and returns 1 when enabled.
+   * \param pltData reference to PltFileManager
+   * \return level shift (0 if no coarsening, 1 for 2x)
+   */
+  int computeLevelShift(pele::physics::pltfilemanager::PltFileManager& pltData);
+
+  /**
+   * \brief Coarsen level data from plotfile using conservative averaging
+   * \param a_lev target level index
+   * \param pltData reference to PltFileManager
+   * \param coarsen_ratio refinement ratio for coarsening
+   */
+  void coarsenLevelFromPlt(
+    const int a_lev,
+    pele::physics::pltfilemanager::PltFileManager& pltData,
+    const amrex::IntVect& coarsen_ratio);
 
   /**
    * \brief Adds the velocity level data to state
@@ -722,6 +755,17 @@ public:
    * divTau by 1/rho \param scale prefactor of divTau, used to weight by num.
    * scheme property (e.g. 0.5 for Crank Nicholson)
    */
+  //! Under mesh mapping, divide a Xi-space flux divergence by J so that it
+  //! is in physical units (no-op without mapping).
+  void unscaleMappedDivergence(
+    const amrex::Vector<amrex::MultiFab*>& a_div, int a_comp, int a_ncomp);
+
+  //! Under mesh mapping, scale face diffusivities by J/fac_i^2 so that a
+  //! hand-assembled beta . grad_Xi flux is a Xi-space flux (no-op without
+  //! mapping).
+  void scaleFaceDiffusivityMapped(
+    int a_lev, amrex::Array<amrex::MultiFab, AMREX_SPACEDIM>& a_beta_ec);
+
   void computeDivTau(
     const PeleLM::TimeStamp a_time,
     const amrex::Vector<amrex::MultiFab*>& a_divtau,
@@ -1055,7 +1099,14 @@ public:
     const amrex::Geometry& a_geom);
   void addRhoHFluxes(
     const amrex::Array<const amrex::MultiFab*, AMREX_SPACEDIM>& a_fluxes,
-    const amrex::Geometry& a_geom);
+    const amrex::Geometry& a_geom,
+    const amrex::Real& a_factor = 1.0,
+    const int a_nComp = 1);
+#ifdef AMREX_USE_EB
+  void addRhoHFluxesEB(
+    const amrex::Vector<amrex::MultiFab*>& a_EBfluxes,
+    const amrex::Real& a_factor = 1.0);
+#endif
   void addRhoYFluxes(
     const amrex::Array<const amrex::MultiFab*, AMREX_SPACEDIM>& a_fluxes,
     const amrex::Geometry& a_geom,
@@ -1074,7 +1125,8 @@ public:
 
   //-----------------------------------------------------------------------------
   // BOUNDARY CONDITIONS / FILLPATCH
-  amrex::InterpBase* getInterpolator(const int a_method = 1) const;
+  amrex::InterpBase*
+  getInterpolator(const int a_method = 1, const int a_crse_level = -1) const;
 
   // Interpolation method for regrid (default to cell cons interp)
   int m_regrid_interp_method = 1;
@@ -1218,10 +1270,72 @@ public:
     const int lev,
     const amrex::Real a_time);
 
+  // Inject synthetic turbulence into one inflow-adjacent ghost box. Wraps
+  // the PelePhysics call so that the mesh-mapping case, which must supply
+  // the injection face's physical cell-centre coordinates rather than let
+  // TurbInflow derive them from the (Xi-space) Geometry, is handled in one
+  // place.
+  void addTurbInflowToBox(
+    const amrex::Box& a_bx,
+    amrex::FArrayBox& a_data,
+    const int lev,
+    const int dir,
+    const amrex::Orientation::Side& a_side,
+    const amrex::Real a_time);
+
+  // Report the ratio of the level-0 grid's physical spacing on each inflow
+  // face to the turbulence file's transverse spacing. Informational only;
+  // called from checkSetupParams().
+  void reportTurbInflowMaps();
+  void reportTurbInflowResolution();
+
+  void fillFromRecyclingPlane(amrex::MultiFab& a_vel, int vel_comp, int lev);
+
+  // Full-mode mass-flux control: rescale the injection buffer's normal
+  // velocity so the injected volumetric flow matches the bcnormal target.
+  // Called from updateRecyclingPlaneSnapshot after the buffer is populated.
+  void applyRecyclingFluxControl();
+  // Volumetric flow of the bcnormal inflow profile through the inlet face
+  // on the given side of m_inlet_plane_dir, integrated over the inlet-face
+  // fluid footprint (recycling preload and synthetic turbulence disabled,
+  // so this is the problem's target mean inflow).
+  amrex::Real computeRecyclingTargetFlow(amrex::Orientation::Side a_side);
+  // Area-weighted integral of component a_comp over a (possibly shifted)
+  // copy of the level-0 recycling slab, restricted to a_mask (0/1; may be
+  // null). a_mask_shift maps a_slab's cell indices onto the mask's:
+  // mask_iv = slab_iv - a_mask_shift.
+  amrex::Real slabVolumeFlux(
+    const amrex::MultiFab& a_slab,
+    int a_comp,
+    const amrex::iMultiFab* a_mask,
+    const amrex::IntVect& a_mask_shift);
+
+  // (Re)build per-level thin-slab storage for the recycling plane.
+  void buildRecyclingPlaneStorage();
+  // Sample state at the recycling plane, update running mean and store the
+  // current fluctuation. Should be called once per coarse step after the new
+  // velocity is available.
+  void updateRecyclingPlaneSnapshot();
+  // Cell-centered index of the recycling plane on level `lev`.
+  int computeRecyclingSrcIndex(int lev) const;
+  // Piecewise-constant interpolation of a coarser-level recycling slab onto
+  // this level's slab layout (used for both the velocity snapshot and for
+  // seeding the running mean on newly created levels).
+  void interpRecyclingSlabFromCoarse(
+    amrex::MultiFab& a_fine, const amrex::MultiFab& a_crse, int lev);
+  // If dt>=m_inlet_plane_avg_window, the injected fluctions will be
+  // approximately zero, warn user every step this happens
+  bool m_warned_clipped_recycle_avg_window_this_step;
+
   // Average down operations
   void averageDownState(const PeleLM::TimeStamp a_time);
   void averageDownScalars(const PeleLM::TimeStamp a_time);
   void averageDownVelocity(const PeleLM::TimeStamp a_time);
+  //! detJ-weighted (volume-conservative) restriction of the conserved
+  //! density block [DENSITY..RHOH] (rho, rhoY, rhoH) under mesh mapping.
+  //! Derived TEMP/RHORT are not touched; recompute via setTemperature /
+  //! setThermoPress afterward.
+  void averageDownConservedDensities(const PeleLM::TimeStamp a_time);
   void averageDownAux(const PeleLM::TimeStamp a_time);
   void averageDown(
     const PeleLM::TimeStamp a_time, const int state_comp, const int ncomp);
@@ -1396,6 +1510,12 @@ public:
 
   amrex::Real
   MFSum(const amrex::Vector<const amrex::MultiFab*>& a_MF, const int comp);
+  //! Physical-domain volume integral of a cell-centered field.  Same as
+  //! MFSum without mesh mapping; with it, detJ-weights each cell to give
+  //! the true physical integral (e.g. mass = integral of rho), so the
+  //! balance telescopes to the Xi-space boundary fluxes in addMassFluxes.
+  amrex::Real MFSumMapped(
+    const amrex::Vector<const amrex::MultiFab*>& a_MF, const int comp);
   static amrex::Real MFmax(
     const amrex::MultiFab* a_MF,
     const amrex::iMultiFab& a_mask,
@@ -1582,6 +1702,30 @@ public:
 
   void computeVelocityAdvTerm(const std::unique_ptr<AdvanceAdvData>& advData);
   void updateVelocity(const std::unique_ptr<AdvanceAdvData>& advData);
+
+  /**
+   * \brief Face velocities for the Godunov extrapolation on level a_lev.
+   * Without mesh mapping this is advData->umac[a_lev]. Under mesh mapping
+   * umac holds J.u~ after the MAC projection (see macProject); the
+   * extrapolation in Xi needs the Xi-velocity u~ = umac / J_fc, which is
+   * built in a_scratch and returned instead.
+   */
+  amrex::Array<const amrex::MultiFab*, AMREX_SPACEDIM> getExtrapUmac(
+    int a_lev,
+    const std::unique_ptr<AdvanceAdvData>& advData,
+    amrex::Array<amrex::MultiFab, AMREX_SPACEDIM>& a_scratch);
+
+  /**
+   * \brief Under mesh mapping, multiply advective fluxes computed with the
+   * Xi-velocity u~ by J_fc so that their Xi divergence is J.(physical
+   * divergence), consistent with the J.divU used in advFluxDivergence.
+   * No-op without mapping.
+   */
+  void scaleMappedAdvFluxes(
+    int a_lev,
+    amrex::Array<amrex::MultiFab, AMREX_SPACEDIM>& a_fluxes,
+    int a_comp,
+    int a_ncomp);
 
   void getScalarAdvForce(
     const std::unique_ptr<AdvanceAdvData>& advData,
@@ -1799,6 +1943,7 @@ public:
   amrex::Vector<amrex::BCRec> fetchBCRecArray(const int scomp, const int ncomp);
   amrex::Vector<amrex::BCRec>
   fetchBCRecAuxArray(const int scomp, const int ncomp);
+  amrex::Vector<amrex::BCRec> fetchBCRecDummyArray(const int ncomp);
   amrex::Vector<int> fetchAdvTypeArray(const int scomp, const int ncomp);
   amrex::Vector<int> fetchDiffTypeArray(const int scomp, const int ncomp);
   amrex::Vector<int> fetchAdvTypeAuxArray(const int scomp, const int ncomp);
@@ -1852,6 +1997,94 @@ public:
   amrex::BCRec m_bcrec_divu;
   amrex::Vector<amrex::BCRec> m_bcrec_force;
   amrex::Vector<amrex::BCRec> m_bcrec_aux;
+  amrex::BCRec m_bcrec_dummy;
+
+  // Recycling-plane inflow controls (see fillFromRecyclingPlane).
+  // In the default 'fluctuations' mode, recycling injects a zero-mean
+  // fluctuation onto the inflow ghost cells:
+  //   u_inlet(t) = u_inlet_target_mean + [u_src(t) - <u_src>]
+  // The standard ext_dir BC continues to set u_inlet_target_mean; this
+  // machinery only supplies the bracketed fluctuation.
+  // In 'full' mode, the entire sampled velocity is injected instead:
+  //   u_inlet(t) = gamma(t) * u_src(t)
+  // No running mean is maintained. The boundary fill preserves the sampled
+  // velocity on the recycling face (velocity writes from bcnormal are
+  // ignored there; see PeleLMCCFillExtDirState), so problem setups run
+  // unmodified in either mode.
+  //
+  // gamma is the full-mode mass-flux controller (applyRecyclingFluxControl):
+  // every snapshot the injected sample is rescaled (all velocity
+  // components, preserving the sample's solenoidal structure) so the
+  // injected volumetric flow matches the bcnormal inflow target.
+  // Without it the inlet flow rate is a pure feedback loop with no anchor:
+  // in the low-Mach setting any net heat loss (or gain) between the inlet
+  // and the recycle plane makes div(u) != 0 in between, so the plane
+  // returns a strictly smaller (larger) volume flux than the inlet
+  // received, and the recycled bulk flow drifts monotonically until the
+  // inlet back-flows. An adiabatic constant-area duct is merely neutrally
+  // stable; the controller turns both cases into a hard anchor.
+  // Controlled by peleLM.inlet_plane_flux_control (default on in full
+  // mode); target measured from bcnormal at first use or overridden with
+  // peleLM.inlet_plane_target_flow_rate.
+  enum class RecyclingMode { Fluctuations, Full };
+  RecyclingMode m_recycling_mode = RecyclingMode::Fluctuations;
+  int m_use_inlet_from_plane = 0;
+  int m_inlet_plane_dir = -1;
+  amrex::Real m_inlet_plane_position = 0.0;
+  // Full-mode mass-flux control (see applyRecyclingFluxControl).
+  int m_inlet_plane_flux_control = 1;
+  // Target volumetric flow through the inlet cross-section (EB-masked,
+  // signed along +inlet_plane_dir). NaN = measure from bcnormal on first
+  // use; an input value overrides the measurement.
+  amrex::Real m_inlet_plane_target_flow =
+    std::numeric_limits<amrex::Real>::quiet_NaN();
+  // Most recent flux-control factor (diagnostics).
+  amrex::Real m_recycling_last_gamma = 1.0;
+  // One-shot warning latches for flux control.
+  bool m_warned_recycling_flux_both_sides = false;
+  bool m_warned_recycling_flux_disabled = false;
+  // Fluid footprint (1) vs EB-covered (0) of the first interior cell layer
+  // at the inflow face, on the level-0 slab layout shifted to that layer.
+  // This is the cross-section the recycled sample is actually injected
+  // into, and both flux-control integrals are restricted to it (the plane
+  // and the inlet need not share a cross-section, e.g. a sampling plane
+  // past an expansion). Built lazily by applyRecyclingFluxControl and
+  // invalidated whenever the slab storage is rebuilt.
+  std::unique_ptr<amrex::iMultiFab> m_recycling_inlet_mask;
+  // planeDir cell index of the layer the inlet mask lives on.
+  int m_recycling_inlet_mask_index = 0;
+  // Time-averaging window (in simulation time units) for the running source-
+  // plane mean. <=0 falls back to a cumulative average. Fluctuations mode
+  // only.
+  amrex::Real m_inlet_plane_avg_window = -1.0;
+  // Number of recycling-plane samples to accumulate before injecting any
+  // fluctuation (lets the running mean settle). Fluctuations mode only: a
+  // full-velocity sample is valid from the first snapshot.
+  int m_inlet_plane_warmup_steps = 0;
+  // Set to 1 whenever per-level thin-slab storage needs to be rebuilt
+  // (initialization, regrid). Consumed by updateRecyclingPlaneSnapshot.
+  bool m_recycling_needs_rebuild = true;
+
+  // Per-level thin-slab storage for the recycling plane: one cell thick along
+  // m_inlet_plane_dir, spanning the full transverse cross-section at the
+  // source-plane index for that level's resolution.
+  struct RecyclingPlaneData
+  {
+    amrex::Vector<std::unique_ptr<amrex::MultiFab>> u_src;    // current
+    amrex::Vector<std::unique_ptr<amrex::MultiFab>> mean_src; // running mean
+    // Injection buffer consumed by fillFromRecyclingPlane:
+    // u_src - mean_src (fluctuations mode) or u_src (full mode).
+    amrex::Vector<std::unique_ptr<amrex::MultiFab>> fluct_src;
+#ifdef AMREX_USE_EB
+    // Per-cell mask on the slab: 1 = regular or cut (sampled into the mean
+    // and fluctuation), 0 = EB-covered (excluded). Always rebuilt with the
+    // slab storage; not persisted in checkpoints.
+    amrex::Vector<std::unique_ptr<amrex::iMultiFab>> mask;
+#endif
+    int n_samples = 0;
+    bool initialized = false;
+  };
+  RecyclingPlaneData m_inlet_recycling;
 
   // Advection/Diffusion types
   amrex::Vector<int>
@@ -1920,6 +2153,10 @@ public:
   amrex::Vector<amrex::Real> m_ctrl_time_pts;
   amrex::Vector<amrex::Real> m_ctrl_velo_pts;
   amrex::Vector<amrex::Real> m_ctrl_cntl_pts;
+  // Time-integrated controlled inlet velocity (physical convected distance).
+  // Used to march through the turbulent-inflow data consistently with the
+  // controller. Reconstructed from AC history on restart.
+  amrex::Real m_turb_conv_dist{0.0};
 
   // PMF parameters
   pele::physics::PeleParams<pele::physics::PMF::PmfData::DataContainer>
@@ -1973,6 +2210,10 @@ public:
   int m_plotHeatRelease = 0;
   int m_plotStateSpec = 0;
   int m_plot_int = 0;
+
+#ifdef AMREX_USE_ASCENT
+  pele::PeleLMeXAscent m_ascent;
+#endif
   bool m_plot_overwrite = false;
   bool m_plot_init_state = false;
   int m_plot_zeroEBcovered = 1;
@@ -1989,6 +2230,8 @@ public:
   bool m_write_hdf5_pltfile = false;
   bool m_do_patch_flow_variables = false;
   amrex::Vector<std::string> m_initDataPlt_specname_map = {};
+  bool m_initDataPlt_coarsen = false;
+  int m_level_shift = 0;
 
   //-----------------------------------------------------------------------------
   // ALGORITHM
@@ -2163,12 +2406,14 @@ public:
   amrex::Array<amrex::Real, NUM_SPECIES> m_RhoYNew;
   amrex::Array<amrex::Real, 2 * AMREX_SPACEDIM> m_domainMassFlux;
   amrex::Array<amrex::Real, 2 * AMREX_SPACEDIM> m_domainRhoHFlux;
+  amrex::Real m_domainRhoHFluxEB = 0.0;
   amrex::Array<amrex::Real, 2 * AMREX_SPACEDIM * NUM_SPECIES> m_domainRhoYFlux;
   amrex::Array<amrex::Real, 2 * AMREX_SPACEDIM> m_domainUmacFlux;
 
   std::ofstream tmpStateFile;
   std::ofstream tmpExtremasFile;
   std::ofstream tmpMassFile;
+  std::ofstream tmpEnergyFile;
   std::ofstream tmpSpecFile;
   std::ofstream tmppatchmfrFile;
 
@@ -2246,6 +2491,59 @@ public:
   std::unique_ptr<Hydro::MacProjector> macproj;
   int m_macProjNeedReset{0};
   int m_macProjOldSize{0};
+
+  //-----------------------------------------------------------------------------
+  // Mesh mapping (optional single-block, axis-aligned stretched mesh).
+  // Controlled via the "geometry.mesh_mapping" input; when absent,
+  // m_mesh_map remains null and all metric-field machinery is bypassed.
+  std::unique_ptr<MeshMap> m_mesh_map;
+  bool m_mesh_mapping{false};
+
+  // Cached device-callable evaluator for the active mesh mapping.  See
+  // PeleLMeX_MeshMapEvaluator.H.  Defaults to Kind::Identity when no
+  // mapping is active; refreshed from m_mesh_map->make_evaluator()
+  // whenever the mapping is (re)created (Init and Regrid paths).  This
+  // is the conduit used by user initdata_mapped / bcnormal code to
+  // obtain physical-space coordinates without having to know which
+  // concrete map is active.
+  MeshMapEvaluator m_map_eval{};
+
+  // When true (and mesh mapping is active), WritePlotFile emits a
+  // nodal-displacement MultiFab alongside the cell-centered state so
+  // visualization tools can render the solution on the curvilinear
+  // physical grid rather than on the Xi-space AMReX grid when the
+  // plotfile metadata is recognized by the reader/plugin.
+  // Disable via `peleLM.plot_mesh_mapping = 0` to always write the
+  // standard Xi-space plotfile format.
+  int m_plot_mesh_mapping{1};
+
+  // Mapping-aware state interpolators, one per coarse/fine pair
+  // (m_mapped_interps[c] does level c -> c+1), rebuilt on level-lifecycle
+  // events.  Whole-state fillpatch helpers select one by passing the
+  // coarse level to getInterpolator(); other sites use the legacy interp.
+  amrex::Vector<std::unique_ptr<MeshMappedCellConsInterp>> m_mapped_interps;
+
+  //! Rebuild m_mapped_interps after a level lifecycle event (no-op if
+  //! mesh mapping is disabled).
+  void rebuildMappedInterps();
+
+  //! Access the MeshMap instance (nullptr if mesh mapping is disabled).
+  MeshMap* meshMap() noexcept { return m_mesh_map.get(); }
+  [[nodiscard]] const MeshMap* meshMap() const noexcept
+  {
+    return m_mesh_map.get();
+  }
+  [[nodiscard]] bool hasMeshMapping() const noexcept { return m_mesh_mapping; }
+
+  //! Cached device-callable physical-coordinate evaluator (Identity
+  //! when no mesh mapping is active).
+  [[nodiscard]] const MeshMapEvaluator& meshMapEvaluator() const noexcept
+  {
+    return m_map_eval;
+  }
+
+private:
+  //-----------------------------------------------------------------------------
 
   // Nodal projection
   int m_nodal_mg_max_coarsening_level = 100;

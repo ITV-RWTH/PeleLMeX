@@ -134,6 +134,21 @@ PeleLM::computeDifferentialDiffusionTerms(
   if ((flux_tracking_factor != 0.0) && (m_do_speciesBalance != 0)) {
     addRhoYFluxes(GetArrOfConstPtrs(fluxes[0]), geom[0], flux_tracking_factor);
   }
+  // Same for the energy balance: Fourier and differential diffusion
+  // enthalpy fluxes, components NUM_SPECIES and NUM_SPECIES+1. Skipped for
+  // the Manifold EOS, where enthalpy is not diffused: the corrector term is
+  // never added there so the predictor terms would bias the balance.
+  if (
+    (flux_tracking_factor != 0.0) && (m_do_energyBalance != 0) &&
+    (pele::physics::PhysicsType::eos_type::identifier() != "Manifold")) {
+    addRhoHFluxes(
+      GetArrOfConstPtrs(fluxes[0]), geom[0], flux_tracking_factor, 2);
+#ifdef AMREX_USE_EB
+    if (m_isothermalEB != 0) {
+      addRhoHFluxesEB(GetVecOfPtrs(EBfluxes), flux_tracking_factor);
+    }
+#endif
+  }
 
   //----------------------------------------------------------------
   // Compute divergence/fill a_viscTerm
@@ -244,6 +259,90 @@ PeleLM::computeDifferentialDiffusionTerms(
     }
   }
 #endif
+
+  // Under mesh mapping the flux divergence was computed in Xi-space on
+  // Xi-space fluxes (bcoeff carries the J/fac^2 factor).  That produces
+  // J . (physical divergence).  Divide each divergence term by J so the
+  // returned Dn / Dnp1 / Dwbar / DT are in physical-space units.
+  if (m_mesh_mapping) {
+    for (int lev = 0; lev <= finest_level; ++lev) {
+      amrex::MultiFab& dterm =
+        (a_time == AmrOldTime) ? diffData->Dn[lev] : diffData->Dnp1[lev];
+      const int nc = dterm.nComp();
+      for (int n = 0; n < nc; ++n) {
+        amrex::MultiFab::Divide(dterm, m_mesh_map->detJ_cc(lev), 0, n, 1, 0);
+      }
+      if (m_nAux > 0) {
+        amrex::MultiFab& dt_aux = (a_time == AmrOldTime)
+                                    ? diffData->Dn_aux[lev]
+                                    : diffData->Dnp1_aux[lev];
+        for (int n = 0; n < dt_aux.nComp(); ++n) {
+          amrex::MultiFab::Divide(dt_aux, m_mesh_map->detJ_cc(lev), 0, n, 1, 0);
+        }
+      }
+      if ((is_init == 0) && (m_use_wbar != 0)) {
+        for (int n = 0; n < diffData->Dwbar[lev].nComp(); ++n) {
+          amrex::MultiFab::Divide(
+            diffData->Dwbar[lev], m_mesh_map->detJ_cc(lev), 0, n, 1, 0);
+        }
+      }
+      if ((is_init == 0) && (m_use_soret != 0)) {
+        for (int n = 0; n < diffData->DT[lev].nComp(); ++n) {
+          amrex::MultiFab::Divide(
+            diffData->DT[lev], m_mesh_map->detJ_cc(lev), 0, n, 1, 0);
+        }
+      }
+    }
+  }
+}
+
+void
+PeleLM::unscaleMappedDivergence(
+  const amrex::Vector<amrex::MultiFab*>& a_div,
+  const int a_comp,
+  const int a_ncomp)
+{
+  // Under mesh mapping a flux divergence formed in Xi-space from Xi-space
+  // fluxes (bcoeff carries J/fac^2) is J . (physical divergence); divide
+  // by J to return to physical units.  No-op without mapping.
+  if (!m_mesh_mapping) {
+    return;
+  }
+  for (int lev = 0; lev <= finest_level; ++lev) {
+    for (int n = 0; n < a_ncomp; ++n) {
+      amrex::MultiFab::Divide(
+        *a_div[lev], m_mesh_map->detJ_cc(lev), 0, a_comp + n, 1, 0);
+    }
+  }
+}
+
+void
+PeleLM::scaleFaceDiffusivityMapped(
+  const int a_lev, amrex::Array<amrex::MultiFab, AMREX_SPACEDIM>& a_beta_ec)
+{
+  // Under mesh mapping the diffusion operators carry (J/fac_i^2) . beta on
+  // face i, so that beta . d(phi)/dXi is the Xi-space flux (J/fac_i) . F
+  // whose Xi-divergence is J . (physical divergence).  Correction fluxes
+  // assembled by hand from a face diffusivity and a Xi-gradient must carry
+  // the same factor to be consistent with them.  No-op without mapping.
+  if (!m_mesh_mapping) {
+    return;
+  }
+  for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
+    const auto& fac_ma = m_mesh_map->fac_fc(a_lev, idim).const_arrays();
+    const auto& detJ_ma = m_mesh_map->detJ_fc(a_lev, idim).const_arrays();
+    const auto& b_ma = a_beta_ec[idim].arrays();
+    const int nc = idim;
+    const int ncomp = a_beta_ec[idim].nComp();
+    amrex::ParallelFor(
+      a_beta_ec[idim], amrex::IntVect(0), ncomp,
+      [=] AMREX_GPU_DEVICE(int box_no, int i, int j, int k, int n) noexcept {
+        const amrex::Real f = fac_ma[box_no](i, j, k, nc);
+        const amrex::Real dJ = detJ_ma[box_no](i, j, k);
+        b_ma[box_no](i, j, k, n) *= dJ / (f * f);
+      });
+  }
+  amrex::Gpu::streamSynchronize();
 }
 
 template <typename EOSType>
@@ -780,6 +879,9 @@ PeleLM::addWbarTerm(
     constexpr int addTurbContrib = 0;
     amrex::Array<amrex::MultiFab, AMREX_SPACEDIM> beta_ec = getDiffusivity(
       lev, 0, NUM_SPECIES, doZeroVisc, bcRecSpec, *a_beta[lev], addTurbContrib);
+    // gradWbar below is a Xi-gradient: make the Wbar flux a Xi-space flux
+    // like the species fluxes it is added to.
+    scaleFaceDiffusivityMapped(lev, beta_ec);
 
     const amrex::Box& domain = geom[lev].Domain();
     const bool use_harmonic_avg = m_harm_avg_cen2edge != 0;
@@ -909,6 +1011,9 @@ PeleLM::addSoretTerm(
     constexpr int doZeroVisc = 1;
     amrex::Array<amrex::MultiFab, AMREX_SPACEDIM> beta_ec = getDiffusivity(
       lev, NUM_SPECIES + 2, NUM_SPECIES, doZeroVisc, bcRecSpec, *a_beta[lev]);
+    // gradT below is a Xi-gradient: make the Soret flux a Xi-space flux like
+    // the species fluxes it is added to.
+    scaleFaceDiffusivityMapped(lev, beta_ec);
 
     const amrex::Box& domain = geom[lev].Domain();
     const bool use_harmonic_avg = m_harm_avg_cen2edge != 0;
@@ -1088,6 +1193,31 @@ PeleLM::differentialDiffusionUpdate(
   const std::unique_ptr<AdvanceDiffData>& diffData)
 {
   BL_PROFILE("PeleLMeX::differentialDiffusionUpdate()");
+
+  // Refill the AmrNewTime ghost cells of the scalars about to be
+  // diffused.  See PeleLM::diffuseVelocity for the analogous fix and
+  // the LidDrivenCavity regression for the discovery of this class
+  // of bug: the implicit Crank-Nicholson solve in diffuse_scalar
+  // pulls its Dirichlet boundary value from the ghost cells of its
+  // input MultiFab when no explicit a_boundary is supplied.  Scalar
+  // advection between the last fillPatchState (in oneSDC) and this
+  // routine writes new interior values without refreshing the
+  // ghosts, so the implicit solve would otherwise see stale (or, in
+  // pathological cases, zero) Dirichlet data at Inflow faces.  For
+  // typical Pele setups where Inflow scalars are static this would
+  // be benign, but it is wrong as soon as bcnormal becomes time-
+  // dependent and is hostile to anyone porting moving-wall- or
+  // moving-Dirichlet-style problems to PeleLMeX.  Refilling now keeps
+  // the implicit solve consistent with whatever bcnormal currently
+  // returns at AmrNewTime.
+  fillPatchSpecies(AmrNewTime);
+  if (m_nAux > 0) {
+    fillPatchAux(AmrNewTime);
+  }
+  // Temperature ghost cells are managed explicitly by the
+  // deltaTIter_prepare / deltaTIter_update pair below (which sets T
+  // and its ghost to zero before each deltaT solve and refills via
+  // fillPatchTemp after).  No refill needed here.
 
   //------------------------------------------------------------------------
   // Setup fluxes
@@ -1321,6 +1451,7 @@ PeleLM::differentialDiffusionUpdate(
   fluxDivergence(
     GetVecOfPtrs(diffData->Dhat), 0, GetVecOfArrOfPtrs(fluxes), 0, NUM_SPECIES,
     1, -1.0);
+  unscaleMappedDivergence(GetVecOfPtrs(diffData->Dhat), 0, NUM_SPECIES);
 
   // Repeat for auxiliaries
   if (m_nAux > 0) {
@@ -1329,6 +1460,7 @@ PeleLM::differentialDiffusionUpdate(
     fluxDivergence(
       GetVecOfPtrs(diffData->Dhat_aux), 0, GetVecOfArrOfPtrs(fluxes_aux), 0,
       m_nAux, 1, -1.0);
+    unscaleMappedDivergence(GetVecOfPtrs(diffData->Dhat_aux), 0, m_nAux);
   }
 
   // Update species
@@ -1502,6 +1634,7 @@ PeleLM::differentialDiffusionUpdate(
         GetVecOfPtrs(diffData->Dhat), NUM_SPECIES, GetVecOfArrOfPtrs(fluxes),
         NUM_SPECIES, 2, 1, -1.0);
     }
+    unscaleMappedDivergence(GetVecOfPtrs(diffData->Dhat), NUM_SPECIES, 2);
 
     //------------------------------------------------------------------------
     // Recompute RhoH (before deltaT iters: we've updated species at the new
@@ -1628,6 +1761,19 @@ PeleLM::differentialDiffusionUpdate(
           amrex::Print() << "deltaT_iters not converged !\n";
         }
       }
+    }
+
+    // If doing energy balance, compute face domain integrals of the
+    // converged Fourier and differential diffusion enthalpy fluxes
+    // (components NUM_SPECIES and NUM_SPECIES+1) using level 0 since
+    // we've averaged down the fluxes already
+    if (m_sdcIter == m_nSDCmax && (m_do_energyBalance != 0)) {
+      addRhoHFluxes(GetArrOfConstPtrs(fluxes[0]), geom[0], 1.0, 2);
+#ifdef AMREX_USE_EB
+      if (m_isothermalEB != 0) {
+        addRhoHFluxesEB(GetVecOfPtrs(EBfluxes));
+      }
+#endif
     }
   }
   //------------------------------------------------------------------------
@@ -1776,6 +1922,7 @@ PeleLM::deltaTIter_update(
       GetVecOfPtrs(diffData->Dhat), NUM_SPECIES, a_fluxes, NUM_SPECIES, 2, 1,
       -1.0);
   }
+  unscaleMappedDivergence(GetVecOfPtrs(diffData->Dhat), NUM_SPECIES, 2);
 
   //------------------------------------------------------------------------
   // Recompute RhoH
@@ -1897,6 +2044,23 @@ PeleLM::diffuseVelocity()
   BL_PROFILE("PeleLMeX::diffuseVelocity()");
   // Get the density component BCRec to get viscosity on faces
   auto bcRec = fetchBCRecArray(DENSITY, 1);
+
+  // BUGFIX: the implicit Crank-Nicholson solve below calls setLevelBC
+  // on the velocity MultiFab and pulls the Dirichlet boundary value
+  // from its ghost cells.  After updateVelocity (the explicit
+  // predictor) the new-time velocity ghost cells contain whatever
+  // was there from the previous fillpatch, NOT the bcnormal value at
+  // Inflow faces -- in particular they are zero for a moving-wall
+  // tangential component that has not been refilled since.  Without
+  // this refill the implicit corrector enforces u_face = 0 at the
+  // Inflow boundary instead of the user-supplied value, so the only
+  // wall-stress contribution comes from the explicit 0.5*divTau^n
+  // half of the C-N split.  See the LidDrivenCavity regression test
+  // for the test case that surfaces this.
+  for (int lev = 0; lev <= finestLevel(); ++lev) {
+    auto& vel_mf = getLevelDataPtr(lev, AmrNewTime)->state;
+    setInflowBoundaryVel(vel_mf, lev, AmrNewTime);
+  }
 
   // CrankNicholson 0.5 coeff
   const amrex::Real dt_lcl = 0.5 * m_dt;
