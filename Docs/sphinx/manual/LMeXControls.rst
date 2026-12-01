@@ -226,6 +226,9 @@ The following list of derived variables are available in PeleLMeX:
     * - `HeatRelease`
       - 1
       - Heat release rate from chem. reactions
+    * - `Cpmix`
+      - 1
+      - Mixture-averaged heat capacity at constant pressure [J/kg/K]
     * - `rhominsumrhoY`
       - 1
       - Rho minus sum of rhoYs, for debug purposes
@@ -305,6 +308,8 @@ Transport coefficients and LES
     peleLM.Prandtl = 0.7                   # [OPT, DEF=0.7] If fixed_Pr or doing LES, specifies the Prandtl number
     peleLM.Schmidt = 0.7                   # [OPT, DEF=0.7] If doing LES, specifies the Schmidt number
     peleLM.Lewis = 1.0                     # [OPT, DEF=1.0] If fixed_Le, specifies the Lewis number
+    peleLM.fixed_Le_i = 0                  # [OPT, DEF=0] Use fixed species-specific Lewis numbers (exclusive with fixed_Le)
+    peleLM.Lewis.H2 = 0.3                  # [OPT, DEF=1.0] If fixed_Le_i, specifies the Lewis number of species H2 (one entry per species)
 
     peleLM.les_model = "None"              # [OPT, DEF="None"] Model to compute turbulent viscosity: None, Smagorinsky, WALE, Sigma
     peleLM.les_cs_smag = 0.18              # [OPT, DEF=0.18] If using Smagorinsky LES model, provides model coefficient

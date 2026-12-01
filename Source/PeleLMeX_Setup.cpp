@@ -138,7 +138,7 @@ PeleLM::Setup()
         amrex::Print() << " and Pr = " << 1.0 / m_Prandtl_inv << "\n";
       }
     } else if (m_verbose != 0) {
-      if (m_fixed_Le == 0 && m_fixed_Pr == 0) {
+      if (m_fixed_Le == 0 && m_fixed_Le_i == 0 && m_fixed_Pr == 0) {
         if (m_use_soret == 0) {
           amrex::Print() << "    Using mixture-averaged transport \n";
         } else {
@@ -154,6 +154,9 @@ PeleLM::Setup()
         if (m_fixed_Le != 0) {
           amrex::Print() << "    Using fixed Le = " << 1.0 / m_Lewis_inv
                          << "\n";
+        }
+        if (m_fixed_Le_i != 0) {
+          amrex::Print() << "    Using fixed species Lewis numbers \n";
         }
         if (m_fixed_Pr != 0) {
           amrex::Print() << "    Using fixed Pr = " << 1.0 / m_Prandtl_inv
@@ -676,6 +679,10 @@ PeleLM::readParameters()
   }
   pp.query("unity_Le", m_unity_Le);
   pp.query("fixed_Le", m_fixed_Le);
+  pp.query("fixed_Le_i", m_fixed_Le_i);
+  for (int n = 0; n < NUM_SPECIES; ++n) {
+    m_Lewis_i_inv[n] = 1.0;
+  }
   pp.query("fixed_Pr", m_fixed_Pr);
   if (m_unity_Le != 0) {
     m_fixed_Le = 1;
@@ -703,17 +710,27 @@ PeleLM::readParameters()
       m_Schmidt_inv = m_Lewis_inv * m_Prandtl_inv;
     }
   }
+  // fixed_Le_i: species-specific Lewis numbers peleLM.Lewis.<species>,
+  // read in variablesSetup() once the species names are available
+  if (m_fixed_Le_i != 0 && m_fixed_Le != 0) {
+    amrex::Abort("peleLM.fixed_Le_i and peleLM.fixed_Le (or unity_Le) are "
+                 "mutually exclusive");
+  }
+
   if (
     (m_use_wbar != 0 || m_use_soret != 0) &&
-    (m_fixed_Le != 0 || m_fixed_Pr != 0)) {
+    (m_fixed_Le != 0 || m_fixed_Le_i != 0 || m_fixed_Pr != 0)) {
     m_use_wbar = 0;
     m_use_soret = 0;
     amrex::Print() << "WARNING: use_wbar and use_soret set to false because "
-                      "fixed_Pr or fixed_Le is true \n";
+                      "fixed_Pr, fixed_Le or fixed_Le_i is true \n";
   }
 
   // Manifold EOS: invPrandtl needs to be 0 because H not used
   if (pele::physics::PhysicsType::eos_type::identifier() == "Manifold") {
+    if (m_fixed_Le_i != 0) {
+      amrex::Abort("peleLM.fixed_Le_i is not supported with the Manifold EOS");
+    }
     m_Prandtl_inv = 0.0;
   }
 
@@ -1467,6 +1484,23 @@ PeleLM::variablesSetup()
   } else {
     amrex::Print() << " => Total number of state variables: " << NVAR << "\n";
   }
+  if (m_fixed_Le_i != 0 && m_incompressible == 0) {
+    // Species-specific Lewis numbers: peleLM.Lewis.<species> (default 1)
+    amrex::Vector<std::string> spec_names;
+    pele::physics::eos::speciesNames<pele::physics::PhysicsType::eos_type>(
+      spec_names, &(eos_parms.host_parm()));
+    amrex::ParmParse pplewis("peleLM.Lewis");
+    amrex::Print() << " Species Lewis numbers (fixed_Le_i):\n";
+    for (int n = 0; n < NUM_SPECIES; ++n) {
+      amrex::Real Lewis_n = 1.0;
+      pplewis.query(spec_names[n].c_str(), Lewis_n);
+      if (Lewis_n <= 0.0) {
+        amrex::Abort("peleLM.Lewis." + spec_names[n] + " must be > 0");
+      }
+      m_Lewis_i_inv[n] = 1.0 / Lewis_n;
+      amrex::Print() << "   Le(" << spec_names[n] << ") = " << Lewis_n << "\n";
+    }
+  }
   if (m_nAux > 0) {
     // Resolve the species whose diffusivity is used by an auxiliary
     amrex::Vector<std::string> aux_spec_names;
@@ -1697,6 +1731,11 @@ PeleLM::derivedSetup()
     derive_lst.add(
       "HeatRelease", amrex::IndexType::TheCellType(), 1,
       pelelmex_derheatrelease, the_same_box);
+
+    // Heat capacity
+    derive_lst.add(
+      "Cpmix", amrex::IndexType::TheCellType(), 1, pelelmex_dercpmix,
+      the_same_box);
 
     // Thermal diffusivity
     derive_lst.add(
