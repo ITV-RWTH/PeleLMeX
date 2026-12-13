@@ -600,7 +600,7 @@ PeleLM::chemForcingRedistribute(const int lev, amrex::MultiFab& a_F)
 
   // q_i = d_i / (sum of the neighbours' a)
   amrex::ParallelFor(
-    defic, NUM_SPECIES,
+    defic, amrex::IntVect(0), NUM_SPECIES,
     [=] AMREX_GPU_DEVICE(int b, int i, int j, int k, int n) noexcept {
       const auto& a = a_ma[b];
       const amrex::Real S = AMREX_D_TERM(
@@ -615,7 +615,7 @@ PeleLM::chemForcingRedistribute(const int lev, amrex::MultiFab& a_F)
 
   // s_j = min(1, 1 / sum of the neighbours' q) for donors
   amrex::ParallelFor(
-    defic, NUM_SPECIES,
+    defic, amrex::IntVect(0), NUM_SPECIES,
     [=] AMREX_GPU_DEVICE(int b, int i, int j, int k, int n) noexcept {
       const auto& q = q_ma[b];
       const amrex::Real Q = AMREX_D_TERM(
