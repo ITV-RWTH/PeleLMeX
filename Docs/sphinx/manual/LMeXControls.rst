@@ -543,7 +543,7 @@ Chemistry integrator
     peleLM.chem_integrator   = "ReactorCvode"   # Chemistry integrator, from PelePhysics available list
     peleLM.use_typ_vals_chem = 1                # [OPT, DEF=1] Use Typical values to scale components in the reactors
     peleLM.typical_values_reset_int = 5         # [OPT, DEF=10] Frequency at which the typical values are updated
-    peleLM.chem_forcing_limiter = 0             # [OPT, DEF=0] Limit the species forcing of the chemistry so that rhoY^n + dt F >= 0
+    peleLM.chem_forcing_limiter = 0             # [OPT, DEF=0] Positivity limiter of the chemistry forcing: 0 off, 1 clip (not conservative), 2 redistribute (conservative)
     ode.rtol = 1.0e-6                           # [OPT, DEF=1e-10] Relative tolerance of the chem. reactor
     ode.atol = 1.0e-6                           # [OPT, DEF=1e-10] Absolute tolerance of the chem. reactor, or pre-factor of the typical values when used
     cvode.solve_type = denseAJ_direct           # [OPT, DEF=GMRES] Linear solver employed for CVODE Newton direction
@@ -562,11 +562,20 @@ drive :math:`\rho Y_k` below zero within the step. Rates evaluated at negative r
 away (e.g. a fast recombination A + B :math:`\rightarrow` C with [A], [B] < 0 has a positive rate), and CVODE fails.
 Two optional guards address this:
 
-* ``peleLM.chem_forcing_limiter = 1`` limits the forcing to :math:`F_k \geq -\max(\rho Y_k^n, 0)/\Delta t`, so
+* ``peleLM.chem_forcing_limiter = 1`` clips the forcing to :math:`F_k \geq -\max(\rho Y_k^n, 0)/\Delta t`, so
   transport alone can at most empty a cell within the step. :math:`I_R` stays the chemical source, because it is
-  computed with the limited forcing. The removed part of the drain is not conserved: the species mass changes by up
-  to :math:`|\Delta F_k| \Delta t` per cell and step, and the enthalpy forcing is not adjusted. With
-  ``peleLM.v > 1`` the number of limited (cell, species) pairs and the largest removed :math:`\rho Y` are printed.
+  computed with the limited forcing. The clipped part of the drain is not conserved: the cell keeps mass that its
+  fluxes carried to the neighbours, so species mass is created (up to :math:`|\Delta F_k| \Delta t` per cell and
+  step), and the enthalpy forcing is not adjusted. With ``peleLM.v > 1`` the number of clipped (cell, species)
+  pairs and the species mass created per level and SDC iteration are printed.
+* ``peleLM.chem_forcing_limiter = 2`` is the conservative variant: the species mass that would end below zero,
+  :math:`d_i = \max(-(\rho Y_k^n + \Delta t F_k), 0)`, is taken from the same species in the face neighbours on the
+  same level, in proportion to what they hold, :math:`a_j = \max(\rho Y_k^n + \Delta t F_k, 0)`. A donor asked by
+  several cells is scaled back so that it stays non-negative, and the species enthalpy at the donor temperature
+  moves with the mass, so each species and :math:`\rho h` are conserved. Cells covered by a finer level and cells
+  outside the level take no part; a deficit that the neighbours cannot cover (e.g. next to a coarse/fine
+  boundary) is left as it is rather than created. With ``peleLM.v > 1`` the deficit, the moved mass, the part left
+  negative and the net species mass change (round-off) are printed per level.
 * ``ode.nonneg_rates = 1`` (PelePhysics) evaluates the production rates from :math:`\max(Y_k, 0)` and conserves mass.
   It leaves the forcing untouched, so species can still become slightly negative, but without the runaway. It is the
   less intrusive choice; the forcing limiter treats the transport side.

@@ -455,24 +455,27 @@ PeleLM::getScalarReactForce(const std::unique_ptr<AdvanceAdvData>& advData)
     auto const& extF_ma = advData->Forcing[lev].arrays();
     const amrex::Real dtinv = 1.0 / m_dt;
 
-    const bool limitF = (m_chemForcingLimiter != 0);
+    const int limiter = m_chemForcingLimiter;
+    const amrex::Real cellVol = AMREX_D_TERM(
+      geom[lev].CellSize(0), *geom[lev].CellSize(1), *geom[lev].CellSize(2));
 
-    // Report what the limiter removes, before it is applied: the number of
-    // limited (cell, species) pairs and the largest removed rhoY [kg/m3]
-    if (limitF && m_verbose > 1) {
+    // Mode 1 (clip): report the species mass it creates, before applying it
+    if (limiter == 1 && m_verbose > 1) {
       auto r = amrex::ParReduce(
-        amrex::TypeList<amrex::ReduceOpSum, amrex::ReduceOpMax>{},
-        amrex::TypeList<amrex::Long, amrex::Real>{}, advData->Forcing[lev],
-        amrex::IntVect(0),
-        [state_o_ma, state_n_ma, react_ma, dtinv] AMREX_GPU_DEVICE(
-          int box_no, int i, int j,
-          int k) noexcept -> amrex::GpuTuple<amrex::Long, amrex::Real> {
+        amrex::TypeList<
+          amrex::ReduceOpSum, amrex::ReduceOpSum, amrex::ReduceOpMax>{},
+        amrex::TypeList<amrex::Long, amrex::Real, amrex::Real>{},
+        advData->Forcing[lev], amrex::IntVect(0),
+        [state_o_ma, state_n_ma, react_ma,
+         dtinv] AMREX_GPU_DEVICE(int box_no, int i, int j, int k) noexcept
+          -> amrex::GpuTuple<amrex::Long, amrex::Real, amrex::Real> {
           amrex::Array4<amrex::Real const> rhoY_n(
             state_n_ma[box_no], FIRSTSPEC);
           amrex::Array4<amrex::Real const> rhoY_o(
             state_o_ma[box_no], FIRSTSPEC);
           amrex::Long count = 0;
-          amrex::Real removed = 0.0;
+          amrex::Real created = 0.0;
+          amrex::Real created_max = 0.0;
           for (int n = 0; n < NUM_SPECIES; ++n) {
             const amrex::Real F =
               (rhoY_n(i, j, k, n) - rhoY_o(i, j, k, n)) * dtinv -
@@ -481,29 +484,34 @@ PeleLM::getScalarReactForce(const std::unique_ptr<AdvanceAdvData>& advData)
               -amrex::max<amrex::Real>(rhoY_o(i, j, k, n), 0.0) * dtinv;
             if (F < Fmin) {
               ++count;
-              removed = amrex::max(removed, (Fmin - F) / dtinv);
+              created += (Fmin - F) / dtinv;
+              created_max = amrex::max(created_max, (Fmin - F) / dtinv);
             }
           }
-          return {count, removed};
+          return {count, created, created_max};
         });
       amrex::Long count = amrex::get<0>(r);
-      amrex::Real removed = amrex::get<1>(r);
+      amrex::Real created = amrex::get<1>(r) * cellVol;
+      amrex::Real created_max = amrex::get<2>(r);
       amrex::ParallelDescriptor::ReduceLongSum(count);
-      amrex::ParallelDescriptor::ReduceRealMax(removed);
-      amrex::Print() << "   chem_forcing_limiter on level " << lev << ": "
-                     << count << " (cell, species) limited, max rhoY removed "
-                     << removed << " kg/m3\n";
+      amrex::ParallelDescriptor::ReduceRealSum(created);
+      amrex::ParallelDescriptor::ReduceRealMax(created_max);
+      amrex::Print() << "   chem_forcing_limiter=1 on level " << lev << ": "
+                     << count
+                     << " (cell, species) clipped, species mass created "
+                     << created << " kg, max rhoY added " << created_max
+                     << " kg/m3\n";
     }
 
     amrex::ParallelFor(
       advData->Forcing[lev], amrex::IntVect(0), NUM_SPECIES,
       [state_o_ma, state_n_ma, extF_ma, react_ma, dtinv,
-       limitF] AMREX_GPU_DEVICE(int box_no, int i, int j, int k, int n) noexcept {
+       limiter] AMREX_GPU_DEVICE(int box_no, int i, int j, int k, int n) noexcept {
         amrex::Array4<amrex::Real const> rhoY_n(state_n_ma[box_no], FIRSTSPEC);
         amrex::Array4<amrex::Real const> rhoY_o(state_o_ma[box_no], FIRSTSPEC);
         amrex::Real F = (rhoY_n(i, j, k, n) - rhoY_o(i, j, k, n)) * dtinv -
                         react_ma[box_no](i, j, k, n);
-        if (limitF) {
+        if (limiter == 1) {
           // The chemistry starts from rhoY^n: keep rhoY^n + dt F >= 0, so
           // transport alone cannot drive the species below zero within the
           // step. The removed part of the drain is not conserved.
@@ -522,6 +530,166 @@ PeleLM::getScalarReactForce(const std::unique_ptr<AdvanceAdvData>& advData)
         extF_rhoH(i, j, k) = (rhoH_n(i, j, k) - rhoH_o(i, j, k)) * dtinv;
       });
     amrex::Gpu::streamSynchronize();
+
+    if (limiter == 2) {
+      chemForcingRedistribute(lev, advData->Forcing[lev]);
+    }
+  }
+}
+
+// Conservative positivity limiter of the chemistry forcing
+// (peleLM.chem_forcing_limiter = 2). Where rhoY^n + dt F would be negative,
+// the missing species mass is taken from the same species in the face
+// neighbours on the same level, in proportion to what they hold
+// (a = max(rhoY^n + dt F, 0)). A donor asked by several cells is scaled back
+// so that it stays non-negative. The species enthalpy at the donor temperature
+// moves with the mass, so species mass and rhoH are both conserved. Covered
+// cells and cells outside the level neither give nor receive; a deficit that
+// the neighbours cannot cover is left as it is (not created) and reported.
+//   q_i = d_i / sum_{j in N(i)} a_j            (deficient cells)
+//   s_j = min(1, 1 / sum_{i in N(j)} q_i)      (donors)
+//   received_i = q_i sum_{j in N(i)} a_j s_j ,  given_j = a_j s_j sum_{i in
+//   N(j)} q_i
+void
+PeleLM::chemForcingRedistribute(const int lev, amrex::MultiFab& a_F)
+{
+  BL_PROFILE("PeleLMeX::chemForcingRedistribute()");
+  auto* ldataOld_p = getLevelDataPtr(lev, AmrOldTime);
+  const amrex::Real dt = m_dt;
+  const amrex::Real dtinv = 1.0 / m_dt;
+  const auto& period = geom[lev].periodicity();
+  const bool masked = (lev != finest_level);
+  auto const* leosparm = eos_parms.device_parm();
+
+  // available (a) with one ghost cell, deficit (d)
+  amrex::MultiFab avail(grids[lev], dmap[lev], NUM_SPECIES, 1);
+  amrex::MultiFab defic(grids[lev], dmap[lev], NUM_SPECIES, 0);
+  amrex::MultiFab qfac(grids[lev], dmap[lev], NUM_SPECIES, 1);
+  amrex::MultiFab sfac(grids[lev], dmap[lev], NUM_SPECIES, 1);
+  amrex::MultiFab enth(grids[lev], dmap[lev], NUM_SPECIES, 1);
+  avail.setVal(0.0);
+  qfac.setVal(0.0);
+  sfac.setVal(0.0);
+  enth.setVal(0.0);
+
+  auto const& so_ma = ldataOld_p->state.const_arrays();
+  auto const& f_ma = a_F.arrays();
+  auto const& a_ma = avail.arrays();
+  auto const& d_ma = defic.arrays();
+  auto const& q_ma = qfac.arrays();
+  auto const& s_ma = sfac.arrays();
+  auto const& h_ma = enth.arrays();
+  auto const& m_ma = masked ? m_coveredMask[lev]->const_arrays()
+                            : amrex::MultiArray4<int const>{};
+
+  amrex::ParallelFor(
+    defic, [=] AMREX_GPU_DEVICE(int b, int i, int j, int k) noexcept {
+      const bool active = !masked || m_ma[b](i, j, k) != 0;
+      amrex::Array4<amrex::Real const> T(so_ma[b], TEMP);
+      getHGivenT(i, j, k, T, h_ma[b], leosparm);
+      for (int n = 0; n < NUM_SPECIES; ++n) {
+        const amrex::Real end =
+          so_ma[b](i, j, k, FIRSTSPEC + n) + dt * f_ma[b](i, j, k, n);
+        a_ma[b](i, j, k, n) = active ? amrex::max<amrex::Real>(end, 0.0) : 0.0;
+        d_ma[b](i, j, k, n) = active ? amrex::max<amrex::Real>(-end, 0.0) : 0.0;
+      }
+    });
+  amrex::Gpu::streamSynchronize();
+  avail.FillBoundary(period);
+  enth.FillBoundary(period);
+
+  // q_i = d_i / (sum of the neighbours' a)
+  amrex::ParallelFor(
+    defic, NUM_SPECIES,
+    [=] AMREX_GPU_DEVICE(int b, int i, int j, int k, int n) noexcept {
+      const auto& a = a_ma[b];
+      const amrex::Real S = AMREX_D_TERM(
+        a(i - 1, j, k, n) + a(i + 1, j, k, n),
+        +a(i, j - 1, k, n) + a(i, j + 1, k, n),
+        +a(i, j, k - 1, n) + a(i, j, k + 1, n));
+      const amrex::Real d = d_ma[b](i, j, k, n);
+      q_ma[b](i, j, k, n) = (d > 0.0 && S > 0.0) ? d / S : 0.0;
+    });
+  amrex::Gpu::streamSynchronize();
+  qfac.FillBoundary(period);
+
+  // s_j = min(1, 1 / sum of the neighbours' q) for donors
+  amrex::ParallelFor(
+    defic, NUM_SPECIES,
+    [=] AMREX_GPU_DEVICE(int b, int i, int j, int k, int n) noexcept {
+      const auto& q = q_ma[b];
+      const amrex::Real Q = AMREX_D_TERM(
+        q(i - 1, j, k, n) + q(i + 1, j, k, n),
+        +q(i, j - 1, k, n) + q(i, j + 1, k, n),
+        +q(i, j, k - 1, n) + q(i, j, k + 1, n));
+      s_ma[b](i, j, k, n) =
+        (a_ma[b](i, j, k, n) > 0.0 && Q > 0.0) ? amrex::min(1.0, 1.0 / Q) : 0.0;
+    });
+  amrex::Gpu::streamSynchronize();
+  sfac.FillBoundary(period);
+
+  // Move the mass and its enthalpy; collect the totals for the report
+  const amrex::Real cellVol = AMREX_D_TERM(
+    geom[lev].CellSize(0), *geom[lev].CellSize(1), *geom[lev].CellSize(2));
+  auto r = amrex::ParReduce(
+    amrex::TypeList<
+      amrex::ReduceOpSum, amrex::ReduceOpSum, amrex::ReduceOpSum>{},
+    amrex::TypeList<amrex::Real, amrex::Real, amrex::Real>{}, defic,
+    amrex::IntVect(0),
+    [=] AMREX_GPU_DEVICE(int b, int i, int j, int k) noexcept
+      -> amrex::GpuTuple<amrex::Real, amrex::Real, amrex::Real> {
+      const auto& a = a_ma[b];
+      const auto& q = q_ma[b];
+      const auto& sf = s_ma[b];
+      const auto& h = h_ma[b];
+      amrex::Real dsum = 0.0, moved = 0.0, net = 0.0;
+      amrex::Real dH = 0.0;
+      for (int n = 0; n < NUM_SPECIES; ++n) {
+        // received: q_i sum_j a_j s_j, with the donors' enthalpy
+        amrex::Real recv = 0.0, recvH = 0.0;
+        if (q(i, j, k, n) > 0.0) {
+          for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
+            for (int sgn = -1; sgn <= 1; sgn += 2) {
+              const amrex::IntVect nb(AMREX_D_DECL(
+                i + (dir == 0 ? sgn : 0), j + (dir == 1 ? sgn : 0),
+                k + (dir == 2 ? sgn : 0)));
+              const amrex::Real as = a(nb, n) * sf(nb, n);
+              recv += as;
+              recvH += as * h(nb, n);
+            }
+          }
+          recv *= q(i, j, k, n);
+          recvH *= q(i, j, k, n);
+        }
+        // given: a_j s_j sum_i q_i
+        amrex::Real give = 0.0;
+        if (sf(i, j, k, n) > 0.0) {
+          const amrex::Real Q = AMREX_D_TERM(
+            q(i - 1, j, k, n) + q(i + 1, j, k, n),
+            +q(i, j - 1, k, n) + q(i, j + 1, k, n),
+            +q(i, j, k - 1, n) + q(i, j, k + 1, n));
+          give = a(i, j, k, n) * sf(i, j, k, n) * Q;
+        }
+        f_ma[b](i, j, k, n) += (recv - give) * dtinv;
+        dH += recvH - give * h(i, j, k, n);
+        dsum += d_ma[b](i, j, k, n);
+        moved += recv;
+        net += recv - give;
+      }
+      f_ma[b](i, j, k, NUM_SPECIES) += dH * dtinv;
+      return {dsum, moved, net};
+    });
+  if (m_verbose > 1) {
+    amrex::Real dsum = amrex::get<0>(r) * cellVol;
+    amrex::Real moved = amrex::get<1>(r) * cellVol;
+    amrex::Real net = amrex::get<2>(r) * cellVol;
+    amrex::ParallelDescriptor::ReduceRealSum(dsum);
+    amrex::ParallelDescriptor::ReduceRealSum(moved);
+    amrex::ParallelDescriptor::ReduceRealSum(net);
+    amrex::Print() << "   chem_forcing_limiter=2 on level " << lev
+                   << ": deficit " << dsum << " kg, moved " << moved
+                   << " kg, left negative " << dsum - moved
+                   << " kg, net species mass change " << net << " kg\n";
   }
 }
 

@@ -1809,6 +1809,13 @@ public:
     const std::unique_ptr<AdvanceDiffData>& diffData);
 
   void getScalarReactForce(const std::unique_ptr<AdvanceAdvData>& advData);
+
+  /**
+   * \brief Conservative positivity limiter of the chemistry forcing: the
+   * species mass that would end below zero is taken from the face neighbours
+   * (peleLM.chem_forcing_limiter = 2)
+   */
+  void chemForcingRedistribute(const int lev, amrex::MultiFab& a_F);
   //-----------------------------------------------------------------------------
 
 #ifdef PELE_USE_PLASMA
@@ -2532,8 +2539,9 @@ public:
   // Typical values
   int m_resetTypValInt = 10;
   int m_useTypValChem = 1;
-  // Limit the species forcing of the chemistry so that transport alone cannot
-  // drive rhoY below zero within the step (peleLM.chem_forcing_limiter)
+  // Positivity limiter of the chemistry forcing (peleLM.chem_forcing_limiter):
+  // 0 off, 1 clip F >= -rhoY^n/dt (not conservative), 2 take the missing mass
+  // from the face neighbours (conservative)
   int m_chemForcingLimiter = 0;
   amrex::Real m_typicalYvalMin = 1.0e-10;
   amrex::Vector<amrex::Real> typical_values;
