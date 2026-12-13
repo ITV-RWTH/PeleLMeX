@@ -455,15 +455,62 @@ PeleLM::getScalarReactForce(const std::unique_ptr<AdvanceAdvData>& advData)
     auto const& extF_ma = advData->Forcing[lev].arrays();
     const amrex::Real dtinv = 1.0 / m_dt;
 
+    const bool limitF = (m_chemForcingLimiter != 0);
+
+    // Report what the limiter removes, before it is applied: the number of
+    // limited (cell, species) pairs and the largest removed rhoY [kg/m3]
+    if (limitF && m_verbose > 1) {
+      auto r = amrex::ParReduce(
+        amrex::TypeList<amrex::ReduceOpSum, amrex::ReduceOpMax>{},
+        amrex::TypeList<amrex::Long, amrex::Real>{}, advData->Forcing[lev],
+        amrex::IntVect(0),
+        [state_o_ma, state_n_ma, react_ma, dtinv] AMREX_GPU_DEVICE(
+          int box_no, int i, int j,
+          int k) noexcept -> amrex::GpuTuple<amrex::Long, amrex::Real> {
+          amrex::Array4<amrex::Real const> rhoY_n(
+            state_n_ma[box_no], FIRSTSPEC);
+          amrex::Array4<amrex::Real const> rhoY_o(
+            state_o_ma[box_no], FIRSTSPEC);
+          amrex::Long count = 0;
+          amrex::Real removed = 0.0;
+          for (int n = 0; n < NUM_SPECIES; ++n) {
+            const amrex::Real F =
+              (rhoY_n(i, j, k, n) - rhoY_o(i, j, k, n)) * dtinv -
+              react_ma[box_no](i, j, k, n);
+            const amrex::Real Fmin =
+              -amrex::max<amrex::Real>(rhoY_o(i, j, k, n), 0.0) * dtinv;
+            if (F < Fmin) {
+              ++count;
+              removed = amrex::max(removed, (Fmin - F) / dtinv);
+            }
+          }
+          return {count, removed};
+        });
+      amrex::Long count = amrex::get<0>(r);
+      amrex::Real removed = amrex::get<1>(r);
+      amrex::ParallelDescriptor::ReduceLongSum(count);
+      amrex::ParallelDescriptor::ReduceRealMax(removed);
+      amrex::Print() << "   chem_forcing_limiter on level " << lev << ": "
+                     << count << " (cell, species) limited, max rhoY removed "
+                     << removed << " kg/m3\n";
+    }
+
     amrex::ParallelFor(
       advData->Forcing[lev], amrex::IntVect(0), NUM_SPECIES,
-      [state_o_ma, state_n_ma, extF_ma, react_ma, dtinv] AMREX_GPU_DEVICE(
-        int box_no, int i, int j, int k, int n) noexcept {
+      [state_o_ma, state_n_ma, extF_ma, react_ma, dtinv,
+       limitF] AMREX_GPU_DEVICE(int box_no, int i, int j, int k, int n) noexcept {
         amrex::Array4<amrex::Real const> rhoY_n(state_n_ma[box_no], FIRSTSPEC);
         amrex::Array4<amrex::Real const> rhoY_o(state_o_ma[box_no], FIRSTSPEC);
-        extF_ma[box_no](i, j, k, n) =
-          (rhoY_n(i, j, k, n) - rhoY_o(i, j, k, n)) * dtinv -
-          react_ma[box_no](i, j, k, n);
+        amrex::Real F = (rhoY_n(i, j, k, n) - rhoY_o(i, j, k, n)) * dtinv -
+                        react_ma[box_no](i, j, k, n);
+        if (limitF) {
+          // The chemistry starts from rhoY^n: keep rhoY^n + dt F >= 0, so
+          // transport alone cannot drive the species below zero within the
+          // step. The removed part of the drain is not conserved.
+          F = amrex::max<amrex::Real>(
+            F, -amrex::max<amrex::Real>(rhoY_o(i, j, k, n), 0.0) * dtinv);
+        }
+        extF_ma[box_no](i, j, k, n) = F;
       });
     amrex::ParallelFor(
       advData->Forcing[lev],

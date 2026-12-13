@@ -543,6 +543,7 @@ Chemistry integrator
     peleLM.chem_integrator   = "ReactorCvode"   # Chemistry integrator, from PelePhysics available list
     peleLM.use_typ_vals_chem = 1                # [OPT, DEF=1] Use Typical values to scale components in the reactors
     peleLM.typical_values_reset_int = 5         # [OPT, DEF=10] Frequency at which the typical values are updated
+    peleLM.chem_forcing_limiter = 0             # [OPT, DEF=0] Limit the species forcing of the chemistry so that rhoY^n + dt F >= 0
     ode.rtol = 1.0e-6                           # [OPT, DEF=1e-10] Relative tolerance of the chem. reactor
     ode.atol = 1.0e-6                           # [OPT, DEF=1e-10] Absolute tolerance of the chem. reactor, or pre-factor of the typical values when used
     cvode.solve_type = denseAJ_direct           # [OPT, DEF=GMRES] Linear solver employed for CVODE Newton direction
@@ -553,6 +554,22 @@ Note that the last five parameters belong to the Reactor class of PelePhysics bu
 
 .. note::
    The default chemistry integrator is 'ReactorNull' which do not include the chemical source terms.
+
+The chemistry integrates each cell from :math:`\rho Y_k^n` with the advection-diffusion forcing
+:math:`F_k = (\rho Y_k^{AD} - \rho Y_k^n)/\Delta t - I_{R,k}`. Where a species is (nearly) absent, the
+non-upwinded parts of the species fluxes (the flux correction, Soret, Wbar) can make :math:`F_k` negative enough to
+drive :math:`\rho Y_k` below zero within the step. Rates evaluated at negative radical concentrations can then run
+away (e.g. a fast recombination A + B :math:`\rightarrow` C with [A], [B] < 0 has a positive rate), and CVODE fails.
+Two optional guards address this:
+
+* ``peleLM.chem_forcing_limiter = 1`` limits the forcing to :math:`F_k \geq -\max(\rho Y_k^n, 0)/\Delta t`, so
+  transport alone can at most empty a cell within the step. :math:`I_R` stays the chemical source, because it is
+  computed with the limited forcing. The removed part of the drain is not conserved: the species mass changes by up
+  to :math:`|\Delta F_k| \Delta t` per cell and step, and the enthalpy forcing is not adjusted. With
+  ``peleLM.v > 1`` the number of limited (cell, species) pairs and the largest removed :math:`\rho Y` are printed.
+* ``ode.nonneg_rates = 1`` (PelePhysics) evaluates the production rates from :math:`\max(Y_k, 0)` and conserves mass.
+  It leaves the forcing untouched, so species can still become slightly negative, but without the runaway. It is the
+  less intrusive choice; the forcing limiter treats the transport side.
 
 Embedded Geometry
 -----------------

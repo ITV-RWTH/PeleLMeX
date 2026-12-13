@@ -2532,6 +2532,9 @@ public:
   // Typical values
   int m_resetTypValInt = 10;
   int m_useTypValChem = 1;
+  // Limit the species forcing of the chemistry so that transport alone cannot
+  // drive rhoY below zero within the step (peleLM.chem_forcing_limiter)
+  int m_chemForcingLimiter = 0;
   amrex::Real m_typicalYvalMin = 1.0e-10;
   amrex::Vector<amrex::Real> typical_values;
 

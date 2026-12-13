@@ -762,6 +762,7 @@ PeleLM::readParameters()
     m_do_react = 0; // no species, no reactor: ignore peleLM.do_react
   }
   pp.query("use_typ_vals_chem", m_useTypValChem);
+  pp.query("chem_forcing_limiter", m_chemForcingLimiter);
   pp.query("typical_values_reset_int", m_resetTypValInt);
   pp.query("typical_values_Ymin", m_typicalYvalMin);
   if (m_do_react != 0) {
