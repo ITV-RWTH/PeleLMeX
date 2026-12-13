@@ -608,7 +608,9 @@ PeleLM::chemForcingRedistribute(const int lev, amrex::MultiFab& a_F)
         +a(i, j - 1, k, n) + a(i, j + 1, k, n),
         +a(i, j, k - 1, n) + a(i, j, k + 1, n));
       const amrex::Real d = d_ma[b](i, j, k, n);
-      q_ma[b](i, j, k, n) = (d > 0.0 && S > 0.0) ? d / S : 0.0;
+      // safe denominator: the select is vectorised, both sides are evaluated
+      const amrex::Real Ssafe = (S > 0.0) ? S : 1.0;
+      q_ma[b](i, j, k, n) = (d > 0.0 && S > 0.0) ? d / Ssafe : 0.0;
     });
   amrex::Gpu::streamSynchronize();
   qfac.FillBoundary(period);
@@ -622,8 +624,10 @@ PeleLM::chemForcingRedistribute(const int lev, amrex::MultiFab& a_F)
         q(i - 1, j, k, n) + q(i + 1, j, k, n),
         +q(i, j - 1, k, n) + q(i, j + 1, k, n),
         +q(i, j, k - 1, n) + q(i, j, k + 1, n));
-      s_ma[b](i, j, k, n) =
-        (a_ma[b](i, j, k, n) > 0.0 && Q > 0.0) ? amrex::min(1.0, 1.0 / Q) : 0.0;
+      const amrex::Real Qsafe = (Q > 0.0) ? Q : 1.0;
+      s_ma[b](i, j, k, n) = (a_ma[b](i, j, k, n) > 0.0 && Q > 0.0)
+                              ? amrex::min(1.0, 1.0 / Qsafe)
+                              : 0.0;
     });
   amrex::Gpu::streamSynchronize();
   sfac.FillBoundary(period);
